@@ -477,7 +477,8 @@ pub enum Workspace {
 ///
 /// If `INSTA_WORKSPACE_ROOT` environment variable is set at runtime, use the value as-is.
 /// If `INSTA_WORKSPACE_ROOT` environment variable is set at compile time, use the value as-is.
-/// If `INSTA_WORKSPACE_ROOT` environment variable is not set, use `cargo metadata` to find the workspace root.
+/// If the test runs under cargo-nextest and the crate is in its workspace, use `NEXTEST_WORKSPACE_ROOT`.
+/// Otherwise, use `cargo metadata` to find the workspace root.
 pub fn get_cargo_workspace(workspace: Workspace) -> Arc<PathBuf> {
     // This is useful where CARGO_MANIFEST_DIR at compilation points to some
     // transient location. This can easily happen when building the test in one
@@ -495,6 +496,12 @@ pub fn get_cargo_workspace(workspace: Workspace) -> Arc<PathBuf> {
         Workspace::DetectWithCargo(manifest_dir) => manifest_dir,
     };
 
+    // cargo-nextest runs each test in its own process, so the cache below
+    // never gets a second lookup and every test would run `cargo metadata`.
+    if let Some(workspace_root) = nextest_workspace_root(manifest_dir) {
+        return workspace_root;
+    }
+
     WORKSPACES
         .lock()
         // we really do not care about poisoning here.
@@ -508,6 +515,52 @@ pub fn get_cargo_workspace(workspace: Workspace) -> Arc<PathBuf> {
             })
         })
         .clone()
+}
+
+/// Returns the workspace root that cargo-nextest (0.9.130 and later) passes to
+/// tests in `NEXTEST_WORKSPACE_ROOT`, if `manifest_dir` belongs to that
+/// workspace.
+///
+/// The variable is inherited by anything a test spawns, such as a `cargo test`
+/// of another project, so it is only used for crates below the root that are
+/// not in a nested workspace of their own. Anything else falls back to
+/// `cargo metadata`.
+fn nextest_workspace_root(manifest_dir: &str) -> Option<Arc<PathBuf>> {
+    let root = PathBuf::from(env::var_os("NEXTEST_WORKSPACE_ROOT")?);
+    let manifest_dir = Path::new(manifest_dir);
+    if !manifest_dir.starts_with(&root) {
+        return None;
+    }
+    for dir in manifest_dir.ancestors().take_while(|dir| *dir != root) {
+        if let Ok(manifest) = fs::read_to_string(dir.join("Cargo.toml")) {
+            if declares_workspace(&manifest) {
+                return None;
+            }
+        }
+    }
+    Some(Arc::new(root))
+}
+
+/// Whether a manifest has a `[workspace]` table or a `package.workspace` key.
+/// Errs on the side of `true`, which only means asking `cargo metadata`.
+fn declares_workspace(manifest: &str) -> bool {
+    let mut in_package = false;
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            if line.starts_with("[workspace") {
+                return true;
+            }
+            in_package = line.starts_with("[package]");
+        } else if in_package || line.starts_with("package.workspace") {
+            let key = line.strip_prefix("package.").unwrap_or(line);
+            if let Some(rest) = key.strip_prefix("workspace") {
+                if rest.trim_start().starts_with('=') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn get_cargo_workspace_from_metadata(
@@ -548,6 +601,61 @@ fn test_get_cargo_workspace_manifest_dir() {
     // but should still be a parent of the manifest directory
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     assert!(manifest_dir.starts_with(&*workspace));
+}
+
+#[test]
+fn test_declares_workspace() {
+    assert!(declares_workspace("[workspace]\nmembers = [\"a\"]\n"));
+    assert!(declares_workspace(
+        "[workspace.dependencies]\nfoo = \"1\"\n"
+    ));
+    assert!(declares_workspace(
+        "[package]\nname = \"a\"\nworkspace = \"..\"\n"
+    ));
+    assert!(declares_workspace("package.workspace = \"..\"\n"));
+    assert!(!declares_workspace(
+        "[package]\nname = \"a\"\nversion.workspace = true\n\n[dependencies]\nfoo.workspace = true\n"
+    ));
+    assert!(!declares_workspace(
+        "[package]\nname = \"a\"\n\n[lints]\nworkspace = true\n"
+    ));
+}
+
+#[test]
+fn test_nextest_workspace_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let member = root.join("crates/member");
+    let nested = root.join("fixtures/nested");
+    fs::create_dir_all(&member).unwrap();
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    )
+    .unwrap();
+    fs::write(member.join("Cargo.toml"), "[package]\nname = \"member\"\n").unwrap();
+    fs::write(
+        nested.join("Cargo.toml"),
+        "[package]\nname = \"nested\"\n\n[workspace]\n",
+    )
+    .unwrap();
+
+    let lookup = |dir: &Path| nextest_workspace_root(dir.to_str().unwrap());
+
+    let previous = env::var_os("NEXTEST_WORKSPACE_ROOT");
+    env::set_var("NEXTEST_WORKSPACE_ROOT", root);
+    let found = lookup(&member);
+    let in_nested_workspace = lookup(&nested);
+    let outside = lookup(&env::temp_dir());
+    match previous {
+        Some(previous) => env::set_var("NEXTEST_WORKSPACE_ROOT", previous),
+        None => env::remove_var("NEXTEST_WORKSPACE_ROOT"),
+    }
+
+    assert_eq!(found.as_deref(), Some(&root.to_path_buf()));
+    assert_eq!(in_nested_workspace, None);
+    assert_eq!(outside, None);
 }
 
 #[test]

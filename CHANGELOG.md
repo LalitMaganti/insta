@@ -4,6 +4,10 @@ All notable changes to insta and cargo-insta are documented here.
 
 ## Unreleased
 
+- Use the workspace root that cargo-nextest passes to tests in
+  `NEXTEST_WORKSPACE_ROOT` instead of running `cargo metadata`. nextest runs
+  every test in its own process, so each test with a snapshot ran
+  `cargo metadata` once.
 - Recognize edition 2024 merged doctests as doctests.  `cargo insta test`
   again warns that inline snapshots in doctests can't be updated, instead of
   silently passing, and file snapshots in merged doctests now fail with a
